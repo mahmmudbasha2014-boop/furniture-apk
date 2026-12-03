@@ -1,0 +1,133 @@
+name: apk-render
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Release tag to test, e.g. v1.0.0'
+        required: true
+  release:
+    types: [published]
+permissions:
+  contents: write
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v4
+      - name: Enable KVM
+        run: |
+          echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm4all.rules
+          sudo udevadm control --reload-rules && sudo udevadm trigger --name-match=kvm
+      - name: Fetch release APK
+        run: |
+          TAG="${{ github.event.inputs.tag || github.event.release.tag_name }}"
+          echo "TAG=$TAG" >> "$GITHUB_ENV"
+          curl -fL --retry 3 -o app.apk "https://github.com/${{ github.repository }}/releases/download/$TAG/furniture-${TAG#v}.apk"
+          ls -l app.apk
+          sha256sum app.apk | tee apk.sha256
+      - uses: actions/setup-python@v5
+        with: { python-version: '3.12' }
+      - name: Deps
+        run: |
+          python3 -m pip install pillow uiautomator2 numpy
+          D=$(python3 -c "import uiautomator2,os;print(os.path.dirname(uiautomator2.__file__))")
+          curl -fL -o "$D/assets/u2.apk" https://github.com/openatx/uiautomator2/releases/download/u2-0.5.3/u2.apk
+      - name: Write driver
+        run: |
+          cat > test.py <<'PY'
+          import re, subprocess, time, os
+          import uiautomator2 as u2
+          PKG = "com.instinct.furniture.debug"
+          os.makedirs("out", exist_ok=True)
+          def sh(c): return subprocess.run(c, shell=True, capture_output=True, text=True).stdout
+          def wait(s): time.sleep(s)
+          def shot(name):
+              d.screenshot().convert("RGB").save("out/%s.png" % name); print("SHOT", name, flush=True)
+          def step(name, fn):
+              try:
+                  fn(); print("OK", name, flush=True)
+              except Exception as e:
+                  print("FAIL", name, repr(e)[:300], flush=True)
+          def tap(t):
+              el = d(text=t)
+              if not el.exists(timeout=3): raise Exception("no text " + t)
+              el.click(); wait(3)
+          sh("adb root"); wait(3)
+          sh("adb shell setprop persist.sys.locale ar-EG")
+          sh("adb shell setprop ctl.restart zygote")
+          wait(20)
+          sh("adb wait-for-device")
+          for _ in range(40):
+              if sh("adb shell getprop sys.boot_completed").strip() == "1": break
+              wait(3)
+          wait(10)
+          d = u2.connect()
+          sh("adb shell pm clear " + PKG)
+          sh("adb logcat -c")
+          sh("adb shell monkey -p %s -c android.intent.category.LAUNCHER 1" % PKG)
+          wait(15)
+          shot("00_launch")
+          W, H = d.window_size()
+          step("sofa", lambda: tap("كنبة")); shot("sofa_added")
+          step("drag", lambda: d.swipe(0.5*W, 0.4*H, 0.6*W, 0.45*H, 0.4)); wait(2); shot("dragged")
+          step("table", lambda: tap("ترابيزة")); shot("table_added")
+          step("flip", lambda: tap("قلب")); shot("flipped")
+          step("rotate", lambda: tap("لف")); shot("rotated")
+          step("scale", lambda: tap("كبير")); shot("scaled")
+          step("save", lambda: tap("حفظ")); wait(3)
+          step("share", lambda: tap("مشاركة")); wait(2); shot("share")
+          d.press("back"); wait(2)
+          print("PID", sh("adb shell pidof " + PKG).strip() or "APP EXITED", flush=True)
+          step("projects", lambda: tap("مشاريع")); shot("projects")
+          sh("adb logcat -d | grep FurSelfTest > out/selftest.txt")
+          sh("adb logcat -d -s AndroidRuntime:E > out/crash.txt")
+          print("DONE", flush=True)
+          PY
+      - name: Emulator run
+        uses: reactivecircus/android-emulator-runner@v2
+        with:
+          api-level: 34
+          arch: x86_64
+          target: google_apis
+          profile: pixel_5
+          disable-animations: true
+          disk-size: 4096M
+          ram-size: 3072M
+          emulator-options: -no-window -gpu swiftshader_indirect -no-snapshot -noaudio -no-boot-anim
+          script: |
+            mkdir -p out
+            adb install -r app.apk
+            cp apk.sha256 out/ || true
+            python3 test.py 2>&1 | tee out/driver.log
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: render-ar-a34
+          path: out
+      - name: Publish results to render-results branch
+        if: always()
+        run: |
+          D="render-${TAG}-ar-a34"
+          mkdir -p /tmp/s/$D
+          cp -r out/. /tmp/s/$D/ || true
+          for f in /tmp/s/$D/*.txt /tmp/s/$D/*.log /tmp/s/$D/*.sha256; do [ -f "$f" ] && sed -i -E 's/[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]+/<redacted>/g' "$f"; done
+          git config user.name github-actions
+          git config user.email actions@github.com
+          if git fetch origin render-results; then
+            git checkout -f -B render-results origin/render-results
+          else
+            git checkout --orphan render-results
+            git rm -rf -q . || true
+          fi
+          cp -r /tmp/s/$D .
+          KEEP=$(ls -d render-v*-* 2>/dev/null | sed -E 's/^render-(v[0-9.]+)-.*/\1/' | sort -uV | tail -2)
+          for d in render-v*-*; do v=$(echo "$d" | sed -E 's/^render-(v[0-9.]+)-.*/\1/'); echo "$KEEP" | grep -qx "$v" || git rm -rq "$d"; done
+          git add -f "$D"
+          git commit -m "render $D" || true
+          for i in 1 2 3 4 5 6; do
+            git push origin render-results && break
+            git fetch origin render-results
+            git rebase origin/render-results || git rebase --abort
+            sleep 4
+          done
